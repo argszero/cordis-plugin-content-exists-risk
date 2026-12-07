@@ -297,6 +297,86 @@ test('diagnostics name the rejection and the rung, bounded by warnLimit', async 
   assert.equal(warnings.length, 2, 'the bound holds')
 })
 
+test('after every rung is refused, the next turn pays one unchanged dispatch', async () => {
+  // The trigger sits in assistant content, which the default scope leaves alone,
+  // so no rung can ever be enough. The defect this test pins: without an
+  // exhaustion record, every later turn re-sends the deepest (most expensive)
+  // rewrite and buys the same refusal again. The honest cost of a mount that
+  // cannot save this session is one ordinary dispatch.
+  const { ctx, adapter } = await mount({ ladder: [1, 0] })
+  const build = (extra) => ({
+    provider: 'probe',
+    model: 'm',
+    sessionId: 'sess-exhausted',
+    messages: [
+      assistantMessage(`it said ${TRIGGER}`),
+      userMessage('question', 'q1'),
+      ...(extra === undefined ? [] : [extra]),
+    ],
+  })
+  const first = await collect(ctx.llm.stream(build()))
+  assert.equal(adapter.seen.length, 3, 'the probe and both rungs were refused')
+  assert.equal(isError(first.at(-1)), true)
+
+  const second = build(userMessage('and a follow-up', 'q2'))
+  const later = await collect(ctx.llm.stream(second))
+  assert.equal(adapter.seen.length, 4, 'one dispatch, not another ladder')
+  assert.equal(adapter.seen[3], second, 'and it is the caller\'s own request, unchanged')
+  assert.equal(isError(later.at(-1)), true, 'the provider\'s failure still reaches the consumer')
+  assert.equal(later.length, 1, 'and nothing else does')
+})
+
+test('a scoped surface that shrank re-opens the ladder', async () => {
+  // Compaction dropping the poisoned record is the one event that can give the
+  // same ladder a different outcome, so it must re-open the probe rather than be
+  // swallowed by the breaker.
+  const { ctx, adapter, warnings } = await mount({ ladder: [0] })
+  const build = (text, id) => ({
+    provider: 'probe',
+    model: 'm',
+    sessionId: 'sess-shrink',
+    messages: [assistantMessage(`it said ${TRIGGER}`), userMessage(text, id)],
+  })
+  await collect(ctx.llm.stream(build('a long question indeed', 'q')))
+  assert.equal(adapter.seen.length, 2, 'probe and the single rung, both refused')
+
+  await collect(ctx.llm.stream(build('short', 'q')))
+  assert.equal(adapter.seen.length, 4, 'probe and rung ran again over the smaller surface')
+  assert.match(warnings.join('\n'), /shrank from \d+ to \d+ char\(s\); probing the ladder again/)
+
+  await collect(ctx.llm.stream(build('short', 'q')))
+  assert.equal(adapter.seen.length, 5, 'and an unchanged surface then costs one dispatch again')
+})
+
+test('breaker false keeps re-sending the deepest rung', async () => {
+  const { ctx, adapter } = await mount({ ladder: [0], breaker: false })
+  const build = () => ({
+    provider: 'probe',
+    model: 'm',
+    sessionId: 'sess-nobreaker',
+    messages: [assistantMessage(`it said ${TRIGGER}`), userMessage('question', 'q')],
+  })
+  await collect(ctx.llm.stream(build()))
+  assert.equal(adapter.seen.length, 2)
+  await collect(ctx.llm.stream(build()))
+  assert.equal(adapter.seen.length, 3, 'the old behaviour: one deepest rung, no probe')
+  assert.notEqual(adapter.seen[2], adapter.seen[0], 'and it is a rewrite, not the caller\'s request')
+})
+
+test('the exhaustion record belongs to its own session', async () => {
+  const { ctx, adapter } = await mount({ ladder: [0] })
+  const session = (id) => ({
+    provider: 'probe',
+    model: 'm',
+    sessionId: id,
+    messages: [assistantMessage(`it said ${TRIGGER}`), userMessage('question', 'q')],
+  })
+  await collect(ctx.llm.stream(session('sess-a')))
+  assert.equal(adapter.seen.length, 2)
+  await collect(ctx.llm.stream(session('sess-b')))
+  assert.equal(adapter.seen.length, 4, 'a different session still gets its own probe and rung')
+})
+
 test('warnLimit 0 silences diagnostics without changing behaviour', async () => {
   const { ctx, adapter, warnings } = await mount({ ladder: [0], warnLimit: 0 })
   const chunks = await collect(ctx.llm.stream({ provider: 'probe', model: 'm', messages: [userMessage(`page ${TRIGGER}`, 'a')] }))

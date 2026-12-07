@@ -52,6 +52,18 @@
  * Once a rung works, the session is *latched* to it in memory, so later requests
  * skip the doomed untouched probe and start at the rung already known to work.
  *
+ * The opposite outcome is recorded too, and it is the one that keeps this plugin
+ * affordable on a session it cannot save. When every rung is refused, the ladder
+ * has already proven that spacing every rewritable character is not enough, so a
+ * later turn over the same — or a larger — surface can only buy the same refusal
+ * again, at full cost, on every turn, for a session whose alternative is one
+ * ordinary refusal. The plugin therefore records the exhausted session against
+ * the size of the scoped surface and dispatches later requests **unchanged**,
+ * which is exactly what a mount without this plugin would cost, until that
+ * surface *shrinks*: compaction dropping the poisoned record is the one event
+ * that gives the same ladder a different outcome. `breaker: false` keeps the
+ * previous behaviour (re-send the deepest rung every turn).
+ *
  * ## Why the rewrite is a re-dispatch, not an in-place edit
  *
  * `llm/stream` is a waterfall, but the listener's last argument is the innermost
@@ -163,6 +175,13 @@ export interface Config {
     statuses?: number[];
     /** Bound on emitted warnings per mount. `0` silences logging. Default `5`. */
     warnLimit?: number;
+    /**
+     * Stop re-paying for a ladder already proven short. When every rung has been
+     * refused, later `auto` requests whose scoped surface has not shrunk since are
+     * dispatched unchanged instead of rewritten again. Default `true`; `false`
+     * restores the previous behaviour.
+     */
+    breaker?: boolean;
 }
 /** Configuration with every default materialized and validated. */
 export interface ResolvedConfig {
@@ -175,6 +194,7 @@ export interface ResolvedConfig {
     readonly matchCodes: readonly string[];
     readonly statuses: readonly number[];
     readonly warnLimit: number;
+    readonly breaker: boolean;
 }
 /** The plugin name used by the mount patch. */
 export declare const name = "content-exists-risk";
@@ -256,6 +276,20 @@ export interface RewriteOutcome<M extends WalkableMessage = WalkableMessage> {
  * @returns the outcome, or `undefined` when this transform can change nothing.
  */
 export declare function rewriteMessages<M extends WalkableMessage>(messages: readonly M[], config: ResolvedConfig, newest: number): RewriteOutcome<M> | undefined;
+/**
+ * Count the characters this mount may rewrite, without rewriting them.
+ *
+ * The same walk {@link rewriteMessages} performs — same role scope, same
+ * structural descent into container blocks — counting instead of rebuilding, so
+ * it reads text and allocates nothing. Two callers read it: the exhaustion record
+ * stores the surface's size, and a later request measures its own against that
+ * record to decide whether the ladder deserves another try.
+ *
+ * @param messages - the request's message list.
+ * @param config - resolved configuration.
+ * @returns the total characters of model-visible text in scoped messages.
+ */
+export declare function surfaceExtent(messages: readonly WalkableMessage[], config: ResolvedConfig): number;
 /**
  * Whether one terminal failure is the provider's content-moderation rejection.
  *

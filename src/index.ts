@@ -52,6 +52,18 @@
  * Once a rung works, the session is *latched* to it in memory, so later requests
  * skip the doomed untouched probe and start at the rung already known to work.
  *
+ * The opposite outcome is recorded too, and it is the one that keeps this plugin
+ * affordable on a session it cannot save. When every rung is refused, the ladder
+ * has already proven that spacing every rewritable character is not enough, so a
+ * later turn over the same — or a larger — surface can only buy the same refusal
+ * again, at full cost, on every turn, for a session whose alternative is one
+ * ordinary refusal. The plugin therefore records the exhausted session against
+ * the size of the scoped surface and dispatches later requests **unchanged**,
+ * which is exactly what a mount without this plugin would cost, until that
+ * surface *shrinks*: compaction dropping the poisoned record is the one event
+ * that gives the same ladder a different outcome. `breaker: false` keeps the
+ * previous behaviour (re-send the deepest rung every turn).
+ *
  * ## Why the rewrite is a re-dispatch, not an in-place edit
  *
  * `llm/stream` is a waterfall, but the listener's last argument is the innermost
@@ -129,7 +141,7 @@ export type ScopedRole = 'system' | 'user' | 'assistant' | 'tool'
 const MAX_DEPTH = 8
 
 /** Bound on remembered session rungs; the entry used least recently is evicted. */
-const MAX_LATCH_ENTRIES = 256
+const MAX_MEMORY_ENTRIES = 256
 
 /**
  * Code points that must stay attached to the character before them, so no space
@@ -187,6 +199,13 @@ export interface Config {
   statuses?: number[]
   /** Bound on emitted warnings per mount. `0` silences logging. Default `5`. */
   warnLimit?: number
+  /**
+   * Stop re-paying for a ladder already proven short. When every rung has been
+   * refused, later `auto` requests whose scoped surface has not shrunk since are
+   * dispatched unchanged instead of rewritten again. Default `true`; `false`
+   * restores the previous behaviour.
+   */
+  breaker?: boolean
 }
 
 /** Configuration with every default materialized and validated. */
@@ -200,6 +219,7 @@ export interface ResolvedConfig {
   readonly matchCodes: readonly string[]
   readonly statuses: readonly number[]
   readonly warnLimit: number
+  readonly breaker: boolean
 }
 
 /** The plugin name used by the mount patch. */
@@ -219,6 +239,7 @@ export const Config: z<Config> = z.object({
   matchCodes: z.array(z.string()).default([]),
   statuses: z.array(z.number()).default([400]),
   warnLimit: z.number().default(5),
+  breaker: z.boolean().default(true),
 })
 
 const MODES: readonly Mode[] = ['off', 'observe', 'auto', 'always']
@@ -283,6 +304,7 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     matchCodes: config.matchCodes ?? [],
     statuses,
     warnLimit,
+    breaker: config.breaker ?? true,
   }
 }
 
@@ -502,6 +524,49 @@ export function rewriteMessages<M extends WalkableMessage>(
 }
 
 /**
+ * Count the characters this mount may rewrite, without rewriting them.
+ *
+ * The same walk {@link rewriteMessages} performs — same role scope, same
+ * structural descent into container blocks — counting instead of rebuilding, so
+ * it reads text and allocates nothing. Two callers read it: the exhaustion record
+ * stores the surface's size, and a later request measures its own against that
+ * record to decide whether the ladder deserves another try.
+ *
+ * @param messages - the request's message list.
+ * @param config - resolved configuration.
+ * @returns the total characters of model-visible text in scoped messages.
+ */
+export function surfaceExtent(messages: readonly WalkableMessage[], config: ResolvedConfig): number {
+  const scoped: readonly string[] = config.roles
+  let total = 0
+  for (const message of messages) {
+    if (!scoped.includes(message.role)) continue
+    total += extentBlocks(message.content, 0)
+  }
+  return total
+}
+
+/**
+ * Sum the model-visible text of one block list, descending into containers.
+ * @param blocks - the blocks to measure.
+ * @param depth - current container nesting depth.
+ * @returns the characters of model-visible text.
+ */
+function extentBlocks(blocks: readonly ContentBlock[], depth: number): number {
+  let total = 0
+  for (const block of blocks) {
+    const nested = depth < MAX_DEPTH ? nestedBlocksOf(block) : undefined
+    if (nested !== undefined) {
+      total += extentBlocks(nested, depth + 1)
+      continue
+    }
+    const text = textOf(block)
+    if (text !== undefined) total += text.length
+  }
+  return total
+}
+
+/**
  * Whether one terminal failure is the provider's content-moderation rejection.
  *
  * Gated three ways so an unrelated failure is never retried: the status must be
@@ -548,10 +613,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   // from re-entering: a rewritten request is registered before it is sent, so the
   // listener recognizes it on the way back through the waterfall.
   const dispatched = new WeakSet<GenerateOptions>()
-  // Session id -> index of the first ladder rung worth trying. Written once the
-  // provider has told us which rung it accepts, read to skip a probe already
-  // known to fail. Bounded and in-process (see the module note).
-  const latches = new Map<string, number>()
+  // Session id -> what this mount learned about that session's ladder: the rung
+  // the provider accepted, or the fact that it accepted none and how large the
+  // surface was when that was learned. Bounded and in-process (see the module
+  // note).
+  const memory = new Map<string, Memory>()
   let warned = 0
 
   const report = (line: string): void => {
@@ -563,20 +629,39 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionKey = (request: GenerateOptions): string | undefined =>
     request.sessionId === undefined ? undefined : String(request.sessionId)
 
-  const remember = (request: GenerateOptions, rung: number): void => {
+  const remember = (request: GenerateOptions, entry: Memory): void => {
     const key = sessionKey(request)
     if (key === undefined) return
-    latches.delete(key)
-    latches.set(key, rung)
-    while (latches.size > MAX_LATCH_ENTRIES) {
-      const oldest = latches.keys().next()
+    memory.delete(key)
+    memory.set(key, entry)
+    while (memory.size > MAX_MEMORY_ENTRIES) {
+      const oldest = memory.keys().next()
       if (oldest.done === true) break
-      latches.delete(oldest.value)
+      memory.delete(oldest.value)
     }
+  }
+
+  /**
+   * Record that the provider refused every rung of this request.
+   *
+   * The surface size is measured from the caller's own message list rather than
+   * from the deepest rewrite: the rewrite is a proposal, and what a later turn
+   * has to be compared against is the request as the loop would send it.
+   */
+  const recordExhausted = (request: GenerateOptions, last: Rung | undefined): void => {
+    const extent = surfaceExtent(request.messages, resolved)
+    remember(request, { kind: 'exhausted', extent })
+    const reached = last === undefined ? 'the untouched probe' : describeOutcome(last.outcome, last.newest)
+    report(`every rung was rejected (last: ${reached}, ${String(extent)} scoped char(s)); later turns dispatch unchanged until the surface shrinks`)
   }
 
   /** The message element type this request actually carries, on any line. */
   type RequestMsg = GenerateOptions['messages'][number]
+
+  /** What this mount remembers about one session's ladder. */
+  type Memory =
+    | { readonly kind: 'accepted'; readonly rung: number }
+    | { readonly kind: 'exhausted'; readonly extent: number }
 
   /** One rung of a request's plan, with the ladder index it came from. */
   interface Rung {
@@ -619,10 +704,31 @@ export function apply(ctx: Context, config: Config = {}): void {
     identity: () => AsyncIterable<StreamChunk>,
   ): AsyncGenerator<StreamChunk> {
     const key = sessionKey(request)
-    const latched = key === undefined ? undefined : latches.get(key)
+    const remembered = key === undefined ? undefined : memory.get(key)
     // Where to start: a session that already found its rung skips both the probe
     // and the rungs that were proven insufficient.
-    const start = latched === undefined ? 0 : Math.min(latched, resolved.ladder.length - 1)
+    let latched: number | undefined
+    if (remembered?.kind === 'accepted') latched = Math.min(remembered.rung, resolved.ladder.length - 1)
+    else if (remembered?.kind === 'exhausted') latched = resolved.ladder.length - 1
+
+    // A session whose every rung was refused is the one case where the cheapest
+    // request is also the honest one: the ladder already spaced every rewritable
+    // character, so repeating it over the same or a larger surface buys the same
+    // refusal on every turn. Dispatch unchanged instead — the cost of a mount
+    // without this plugin — until the scoped surface shrinks, the only change
+    // that can give the same ladder a different outcome.
+    if (remembered?.kind === 'exhausted' && resolved.breaker && resolved.mode === 'auto') {
+      const extent = surfaceExtent(request.messages, resolved)
+      if (extent >= remembered.extent) {
+        report(`ladder already exhausted at ${String(remembered.extent)} scoped char(s) and the surface has not shrunk (${String(extent)}); dispatching unchanged`)
+        yield* identity()
+        return
+      }
+      report(`scoped surface shrank from ${String(remembered.extent)} to ${String(extent)} char(s); probing the ladder again`)
+      latched = undefined
+    }
+
+    const start = latched === undefined ? 0 : latched
     const levels = latched === undefined ? resolved.ladder : resolved.ladder.slice(start)
 
     // `undefined` is the untouched probe. A rung that would rewrite nothing is
@@ -658,7 +764,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       return ctx.llm.stream(replacement)
     }
 
-    let held: { readonly frame: StreamChunk; readonly failure: LlmFailure } | undefined
     for (let index = 0; index < plan.length; index += 1) {
       const entry = plan[index]
       const isLast = index === plan.length - 1
@@ -667,28 +772,24 @@ export function apply(ctx: Context, config: Config = {}): void {
       const outcome = yield* attempt(entry === undefined ? identity() : dispatch(entry))
       if (outcome.kind === 'accepted') {
         if (entry !== undefined) {
-          remember(request, entry.rung)
+          remember(request, { kind: 'accepted', rung: entry.rung })
           report(`${describeOutcome(entry.outcome, entry.newest)} — accepted; this session now starts at that rung`)
         }
         return
       }
       if (isLast) {
+        // Every rung was tried and each was refused. Surface the provider's own
+        // terminal frame, unchanged — this plugin never turns a failure into a
+        // success it did not observe — and record the exhaustion, including for a
+        // plan that held a single rung, which is the shape a latched session
+        // reaches on its second turn.
+        recordExhausted(request, entry)
         yield outcome.frame
         return
       }
-      held = outcome
       report(entry === undefined
         ? `request rejected (HTTP ${String(outcome.failure.status ?? '?')}, ${outcome.failure.code}: ${outcome.failure.message}); escalating`
         : `${describeOutcome(entry.outcome, entry.newest)} — still rejected; escalating`)
-    }
-
-    // Every rung was tried and each was refused. Surface the provider's own
-    // terminal frame, unchanged: this plugin never turns a failure into a
-    // success it did not observe.
-    if (held !== undefined) {
-      remember(request, resolved.ladder.length - 1)
-      report('every rung was rejected; the trigger is outside what this mount rewrites (see the module note for what is out of scope)')
-      yield held.frame
     }
   }
 

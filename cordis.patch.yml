@@ -20,6 +20,7 @@
 #           matchCodes: []            # e.g. [INVALID_REQUEST] for a gateway that mangles the message
 #           statuses: [400]
 #           warnLimit: 5              # bounded diagnostics; 0 silences them
+#           breaker: true            # stop re-paying for a ladder already proven short; false restores re-sending the deepest rung
 
 - insert:
     - id: content-exists-risk

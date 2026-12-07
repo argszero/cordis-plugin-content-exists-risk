@@ -9,7 +9,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { describeOutcome, isContentRejection, resolveConfig, rewriteMessages } from '../lib/index.js'
+import { describeOutcome, isContentRejection, resolveConfig, rewriteMessages, surfaceExtent } from '../lib/index.js'
 
 const message = (role, content, id = `${role}-${content.length}`) => ({
   id,
@@ -117,6 +117,22 @@ test('a rewritten message keeps its id, role and source', () => {
   assert.equal(rebuilt.role, 'user')
   assert.deepEqual(rebuilt.source, original.source)
   assert.notEqual(rebuilt, original)
+})
+
+test('surfaceExtent measures scoped model-visible text, through containers', () => {
+  // This is the number an exhausted session is remembered by, so it has to agree
+  // with the walk that rewrites: same role scope, same descent into containers,
+  // and never the `tool-call` arguments a character transform cannot touch.
+  assert.equal(surfaceExtent([user('abc')], resolveConfig()), 3)
+  assert.equal(surfaceExtent([assistant('abcdef')], resolveConfig()), 0, 'assistant content is out of default scope')
+  assert.equal(surfaceExtent([assistant('abcdef')], resolveConfig({ roles: ['assistant'] })), 6)
+  assert.equal(surfaceExtent([
+    message('user', [{ type: 'tool-result', toolCallId: 'c', content: [{ type: 'text', text: '12' }] }]),
+  ], resolveConfig()), 2, 'nested tool-result content counts')
+  assert.equal(surfaceExtent([
+    message('user', [{ type: 'tool-call', id: 'c', name: 'write', arguments: '{"a":1}' }]),
+  ], resolveConfig()), 0, 'tool-call arguments are never counted')
+  assert.equal(surfaceExtent([user('aa'), user('bbb')], resolveConfig()), 5, 'it sums across messages')
 })
 
 test('the character budget stops a pass and says so', () => {

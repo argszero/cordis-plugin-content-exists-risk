@@ -40,11 +40,22 @@ Three properties make that usable rather than reckless:
 |---|---|
 | **A healthy session pays nothing** | The rewrite is *reactive*. An untouched request takes the identity path — `next()` with your own object — so a session that never trips moderation pays no tokens, no cache invalidation, and no re-dispatch. |
 | **Cost is spent newest-first, only as far as needed** | The scope is a ladder (`ladder`, default `[4, 32, 0]`): a rung's *rejection* is the evidence it was not enough, so the next rung rewrites more. Nothing is paid for messages the retry proved irrelevant. Spacing roughly doubles the characters it touches, so scope is the only real currency. |
+| **A session it cannot save stops paying** | When every rung is refused, the plugin records the exhaustion against the size of the rewritten surface and dispatches later turns unchanged — the cost of a mount without this plugin — until that surface shrinks (`breaker`). |
 | **A refused attempt is never shown** | A rejection arrives before the provider streams anything, so the terminal frame of a refused attempt is held back while another rung is available, and only the rung that was actually accepted is streamed. When every rung is refused, the provider's own failure is surfaced unchanged — this plugin never turns a failure into a success it did not observe. |
 
 Once a rung is accepted, the session is latched to it (in memory, for the life of
 the process), so later requests skip the untouched probe and start at the rung
 already known to work.
+
+The opposite outcome is recorded too. When every rung is refused, the ladder has
+already proven that spacing every rewritable character is not enough, so a later
+turn over the same — or a larger — surface can only buy the same refusal again, on
+every turn, at the most expensive scope. The plugin remembers the exhaustion
+together with the size of the scoped surface and dispatches later requests
+**unchanged**, which is exactly what a mount without this plugin would cost,
+until that surface *shrinks*: compaction dropping the poisoned record is the one
+event that can give the same ladder a different outcome. `breaker: false`
+restores the previous behaviour.
 
 ## Install
 
@@ -84,11 +95,13 @@ profile picks it up without any further wiring. Mounting needs no configuration.
 | `matchCodes` | `[]` | Extra failure codes treated as a content rejection. Empty by default — the generic 400 code `INVALID_REQUEST` also covers malformed requests and oversized bodies, so it is not a moderation signal on its own. Add it for a gateway that mangles the message. |
 | `statuses` | `[400]` | HTTP statuses a rejection must carry (a failure reporting no status passes, since a gateway may not forward one). |
 | `warnLimit` | `5` | Bound on emitted warnings per mount. `0` silences them. |
+| `breaker` | `true` | Stop re-paying for a ladder already proven short. Once every rung has been refused, later `auto` requests whose scoped surface has not shrunk since are dispatched unchanged instead of rewritten again. `false` restores re-sending the deepest rung every turn. |
 
 A session that is already dead when you mount this plugin is rescued on its next
 turn: the first request pays one refused probe, the second pays the rung that
-works. Set `mode: always` if you would rather skip the probe and rewrite from the
-start.
+works. If no rung works, the plugin stops there — later turns cost one ordinary
+dispatch until compaction shrinks the surface. Set `mode: always` if you would
+rather skip the probe and rewrite from the start.
 
 ## What it does not fix
 
@@ -105,6 +118,10 @@ start.
 - **Persistence** — the latch is an in-process, bounded map keyed by `sessionId`.
   A restarted daemon pays one extra probe per poisoned session; nothing is
   written to disk or to the session log.
+- **A trigger outside the rewritten scope** — a session like that stays failed.
+  With `breaker` on (the default) it costs one ordinary dispatch per turn instead
+  of a full ladder; it recovers when compaction drops the record, or when you
+  widen `roles`.
 - **Fidelity** — the rewritten text is what the model reads and answers. It is
   legible, but it is not the original, and a rung that fires invalidates the
   provider's prefix cache from the first rewritten message onward. Both are real
@@ -131,7 +148,7 @@ knowingly, and with a log line.
 
 ## Verification
 
-`npm test` builds and runs 48 tests against a real `@deepseek-ai/cordis` context
+`npm test` builds and runs 54 tests against a real `@deepseek-ai/cordis` context
 and a real `@deepseek-ai/dsh-llm` runtime, with a stub provider that refuses a
 request exactly the way moderation does (a terminal `error` finish, no content):
 
@@ -142,21 +159,25 @@ request exactly the way moderation does (a terminal `error` finish, no content):
 - an attempt that already streamed content is **not** retried;
 - a rung that cannot reach the trigger does not retry forever, and the provider's
   own failure is then surfaced unchanged;
+- after every rung is refused, the next turn costs **one** dispatch rather than
+  another ladder, and a surface that shrank re-opens the probe;
 - a healthy request is dispatched as the identical object, with one adapter call;
 - a differently worded 400 is not treated as moderation;
 - `mode: off` / `observe` / `always`, `includeAuxiliary`, a deep-frozen
   loop-style request, and the diagnostic bound.
 
-Nine mutations of the implementation were run against this suite (transform
+Fifteen mutations of the implementation were run against this suite (transform
 disabled, hold-back guard removed, attachment protection removed, rung
 off-by-one, latch not written, latch not read, rejection gate removed, an
-undeclared import, a stale dependency) — each one turned the suite red.
+undeclared import, a stale dependency, breaker removed, exhaustion never
+recorded, the last attempt not recorded, breaker always trips, breaker never
+trips, the shrink not re-opening) — each one turned the suite red.
 
 ## Supported lines
 
 Each line below was measured separately: its own `npm install`, a build with
 `tsc`, then the full suite, with the resolved `@deepseek-ai/dsh-llm` version
-checked first. The suite is identical on all of them — 49 tests, 49 passing —
+checked first. The suite is identical on all of them — 54 tests, 54 passing —
 because the walk reads block content structurally rather than against a tag list,
 and the default role scope names both spellings of a tool result.
 
@@ -167,6 +188,8 @@ and the default role scope names both spellings of a tool result.
 | 0.1.5 prerelease | `0.1.5-alpha.1` |
 | 0.1.6 prerelease | `0.1.6-alpha.1` |
 | 0.2.1 prerelease | `0.2.1-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.3` |
+| 0.2.2 prerelease | `0.2.2-rc.5` |
+| 0.2.3 prerelease | `0.2.3-alpha.4` (with `@deepseek-ai/cordis@4.2.0-alpha.3`) |
 
 From `0.2.1-rc.1` on, tool results are first-class `role: 'tool'` messages and a
 `tool-result` content block in interpreted content is a hard admission refusal;
