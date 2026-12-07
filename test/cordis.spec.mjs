@@ -358,9 +358,15 @@ test('breaker false keeps re-sending the deepest rung', async () => {
   })
   await collect(ctx.llm.stream(build()))
   assert.equal(adapter.seen.length, 2)
-  await collect(ctx.llm.stream(build()))
+  const second = build()
+  await collect(ctx.llm.stream(second))
   assert.equal(adapter.seen.length, 3, 'the old behaviour: one deepest rung, no probe')
-  assert.notEqual(adapter.seen[2], adapter.seen[0], 'and it is a rewrite, not the caller\'s request')
+  // The payload is the only signal here. Every `build()` call allocates a fresh
+  // request, so object identity can never separate the two outcomes — a check on
+  // `adapter.seen[2] !== adapter.seen[0]` holds whether the plugin re-sent the
+  // rewritten rung or dispatched the caller's own request unchanged.
+  assert.notDeepEqual(adapter.seen[2].messages, second.messages, 'and it is a rewrite, not the caller\'s request')
+  assert.equal(JSON.stringify(adapter.seen[2].messages).includes('question'), false, 'the rung spaced the user content')
 })
 
 test('the exhaustion record belongs to its own session', async () => {

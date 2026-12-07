@@ -200,6 +200,7 @@ tool schemas and `options.system` are still never rewritten.
 
 ## Source
 
+- [#15039 — web_fetch-ingested content permanently bricks a session (0.2.2-rc.5, Windows): the same poison, ingested through a fetched JSON body](https://github.com/deepseek-ai/deepseek-harness/discussions/15039)
 - [#7181 — long session blocked by input moderation (400 Content Exists Risk / INVALID_REQUEST)](https://github.com/deepseek-ai/deepseek-harness/discussions/7181)
 - [#6495](https://github.com/deepseek-ai/deepseek-harness/discussions/6495), [#6490](https://github.com/deepseek-ai/deepseek-harness/discussions/6490), [#5445](https://github.com/deepseek-ai/deepseek-harness/discussions/5445), [#6476](https://github.com/deepseek-ai/deepseek-harness/discussions/6476)
 
