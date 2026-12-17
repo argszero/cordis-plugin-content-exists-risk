@@ -191,6 +191,8 @@ and the default role scope names both spellings of a tool result.
 | 0.2.2 prerelease | `0.2.2-rc.5` |
 | 0.2.3 prerelease | `0.2.3-alpha.4` (with `@deepseek-ai/cordis@4.2.0-alpha.3`) |
 
+Local build `0.2.3-local.1` additionally accepts exactly DSH `0.3.0-rc.3`. The shipped JavaScript passed all 54 existing tests with that release’s `dsh-llm` and Cordis `4.2.1`.
+
 From `0.2.1-rc.1` on, tool results are first-class `role: 'tool'` messages and a
 `tool-result` content block in interpreted content is a hard admission refusal;
 before that they were a `tool-result` container inside a user-role message. Both
