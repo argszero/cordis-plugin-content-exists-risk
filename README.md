@@ -190,6 +190,7 @@ and the default role scope names both spellings of a tool result.
 | 0.2.1 prerelease | `0.2.1-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.3` |
 | 0.2.2 prerelease | `0.2.2-rc.5` |
 | 0.2.3 prerelease | `0.2.3-alpha.4` (with `@deepseek-ai/cordis@4.2.0-alpha.3`) |
+| 0.3.0 prerelease | `0.3.0-rc.3`, `0.3.0-rc.4` (with `@deepseek-ai/cordis@4.2.1`) |
 
 From `0.2.1-rc.1` on, tool results are first-class `role: 'tool'` messages and a
 `tool-result` content block in interpreted content is a hard admission refusal;
